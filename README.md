@@ -8,123 +8,177 @@ cgroups, and pivot_root, wired together by hand.
 ## What this is
 
 Docker looks like magic until you take it apart. This project takes it
-apart. Each stage adds exactly one kernel mechanism on top of the last,
-so by the end you have a working, from-scratch demonstration of:
+apart, one kernel mechanism at a time:
 
 - Process isolation via PID namespaces
 - Filesystem isolation via mount namespaces and a private `/proc`
 - Hostname isolation via UTS namespaces
-- A private root filesystem via `pivot_root`
-- Memory, CPU, and process-count limits via cgroups v2
 - Network isolation via network namespaces
+- Shared memory and message queue isolation via IPC namespaces
+- A private root filesystem via `pivot_root`, with a minimal `/dev`
+- Memory, CPU, and process-count limits via cgroups v2
 - Copy-on-write layering via OverlayFS
-- Zombie process reaping, running as PID 1
+- Zombie reaping and signal forwarding, running as PID 1
 
 ## Requirements
 
-- Linux, with cgroups v2 (the unified hierarchy). Most modern distros
-  ship this by default.
-- Root, or `CAP_SYS_ADMIN` at minimum. Namespace and mount syscalls
-  require it.
-- Go 1.21 or later.
+- Linux 5.14 or later with cgroups v2 (the unified hierarchy). Most modern
+  distros ship this by default.
+- Root. Namespaces, mounts and cgroups require it.
+- Go, in the version named in `go.mod` or later.
 - `busybox-static`, for building a minimal root filesystem to run inside
   the container.
 
-## Setup
-
-Build the layered root filesystem the container will pivot into:
+## Quick start
 
 ```bash
 sudo apt install busybox-static
 
-mkdir -p layers/lower/bin layers/lower/proc layers/upper layers/work layers/merged
-cp "$(which busybox)" layers/lower/bin/busybox
-cd layers/lower/bin
-for cmd in sh ls ps mount cat echo hostname ip ping; do
-  ln -sf busybox "$cmd"
-done
-cd -
+make build rootfs
+sudo ./container-from-scratch ./layers
 ```
 
-`layers/lower` is the read-only base image. `layers/upper` is where the
-container's own writes land. `layers/work` is scratch space OverlayFS
-needs internally. None of this is committed; `.gitignore` excludes it.
-
-Build the binary:
+That drops you into a shell inside the container. Without `make`, the same
+steps are:
 
 ```bash
 go build -o container-from-scratch .
+bash scripts/setup-rootfs.sh ./layers
 ```
+
+The setup script copies busybox into `layers/lower` and links the usual
+commands to it. Set `BUSYBOX=/path/to/busybox` to use a specific binary.
 
 ## Usage
 
-```bash
-sudo ./container-from-scratch ./layers
-sudo ./container-from-scratch ./layers /bin/ls /
+```
+container-from-scratch [flags] <layers-dir> [cmd [args...]]
 ```
 
-With no command given, it defaults to `/bin/sh`, an interactive shell
-inside the container.
+```bash
+sudo ./container-from-scratch ./layers /bin/ls /
+sudo ./container-from-scratch -memory 100m -cpus 0.5 ./layers /bin/sh
+```
 
-## What you get
+| Flag        | Default     | Meaning                                                                |
+| ----------- | ----------- | ---------------------------------------------------------------------- |
+| `-memory`   | `20m`       | Memory limit in bytes, or with a `k`, `m` or `g` suffix, at least `4m` |
+| `-cpus`     | `0.1`       | CPU limit in cores                                                     |
+| `-pids`     | `64`        | Limit on processes and threads, at least 16                            |
+| `-hostname` | `container` | Hostname inside the container                                          |
+| `-v`        | off         | Print setup progress to stderr                                         |
+
+For the three limits, `0` means unlimited.
+
+The exit code is that of the command, or `128 + n` if signal `n` killed it.
+Failures of the runtime itself use the same codes as Docker:
+
+| Code  | Meaning                           |
+| ----- | --------------------------------- |
+| `2`   | Invalid command line              |
+| `125` | The container could not be set up |
+| `126` | The command is not executable     |
+| `127` | The command was not found         |
+
+## Things to try
 
 Inside the container:
 
-- `echo $$` reports PID 1, isolated from every process on the host
-- `ps aux` shows only processes inside the container
-- `hostname` reports a name independent of the host
-- `ls /` shows only the layered root filesystem, not the host's
-- Memory use above 20 MB gets OOM-killed
-- CPU use is throttled to roughly 10 percent of one core
-- Process count is capped at 64
-- `ip addr` shows only a loopback interface, and it starts down
-- Writes go to the upper layer only; the lower layer is never touched
+- `ps` shows only the container's processes. PID 1 is the runtime's own
+  init, and your shell is its child.
+- `hostname` reports a name independent of the host.
+- `ls /` shows only the layered root filesystem, not the host's.
+- `ip addr` shows only a loopback interface, and it starts down.
+- `env` shows a small fixed environment. Nothing leaks in from the host.
+- `echo hi > /file`, then look in `layers/upper` on the host. The write
+  landed there, and `layers/lower` is untouched.
+- `x=a; while true; do x=$x$x; done` hits the memory limit and gets
+  OOM-killed.
+- `while true; do :; done` is throttled to 10 percent of one core. Watch
+  it with `top` on the host.
 
 ## How it works
 
-The binary re-executes itself through `/proc/self/exe` with
-`CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWUTS`, and `CLONE_NEWNET` set on
-the child process. That child is born directly into the new namespaces
-and becomes PID 1 inside them. From there it:
+The binary runs twice. The first copy, the launcher, stays on the host. It
+creates a cgroup, writes the limits into it, and re-executes itself through
+`/proc/self/exe` with `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWUTS`,
+`CLONE_NEWNET` and `CLONE_NEWIPC`. The child is also cloned straight into
+the cgroup (`CLONE_INTO_CGROUP`). Starting it first and moving it
+afterwards would leave a moment in which it runs without limits.
 
-1. Makes its mount table private, so nothing it mounts leaks back to
-   the host
-2. Sets a container-local hostname
-3. Mounts an OverlayFS combining the read-only base layer with a
-   writable layer
-4. Calls `pivot_root` into that merged view, replacing its filesystem
-   root entirely and unmounting the old one
-5. Mounts a fresh `/proc`, bound to its own PID namespace
-6. Starts the target command as a child rather than exec'ing into it
-   directly, so it can stay PID 1 and reap any process that gets
-   orphaned onto it
+The second copy is born into the new namespaces as PID 1. It then:
 
-Resource limits are applied from outside the namespaces, on the host
-side: a cgroup is created, memory, CPU, and process-count limits are
-written into it, and the container's real PID is added before it does
-any work.
+1. Unshares the cgroup namespace, hiding the host's cgroup paths
+2. Sets the container's hostname
+3. Makes its mount table private, so nothing it mounts leaks back to the
+   host
+4. Mounts an OverlayFS combining the read-only base layer with a writable
+   layer
+5. Mounts a fresh `/proc` for its own PID namespace, and a small `/dev`
+   with a few harmless devices bind mounted from the host
+6. Calls `pivot_root` into that merged view and unmounts the old root
+7. Starts the target command as a child rather than exec'ing into it, so
+   it can stay PID 1
+
+PID 1 has duties that ordinary programs do not expect. It adopts every
+orphaned process and has to reap it, and the kernel ignores signals sent to
+it that it has no handler for. So this init reaps zombies and passes
+`SIGTERM`, `SIGINT`, `SIGQUIT` and `SIGHUP` on to the command. When the
+command exits, init exits with its code, and the kernel kills whatever is
+left in the namespace. The launcher then removes the cgroup.
+
+If the launcher itself is killed with `SIGKILL`, a parent death signal takes
+the container down with it. Only an empty cgroup directory named
+`/sys/fs/cgroup/container-from-scratch-<pid>` stays behind, which `rmdir`
+removes.
+
+## Development
+
+```bash
+make test   # unit tests, no root needed
+make e2e    # end-to-end tests against the real kernel, uses sudo
+make lint   # gofmt, go vet, golangci-lint, shellcheck
+make help   # everything else
+```
+
+The end-to-end tests run containers for real and check isolation, limits,
+exit codes, signals and cleanup. They work on a temporary copy of the base
+layer, so your own `layers/upper` is left alone. CI runs the unit and
+end-to-end tests on every pull request.
 
 ## What is deliberately out of scope
 
-This is a learning project, not a Docker replacement. Left out on
-purpose:
+This is a learning project, not a Docker replacement. Left out on purpose:
 
-- Image registries or pulling images. You build the root filesystem by
-  hand.
+- Image registries or pulling images. You build the root filesystem
+  yourself.
 - A long-running daemon or REST API. This runs one container and exits.
 - Real bridge networking and iptables NAT. The network namespace is
-  wired up and proven isolated; connecting it to the outside world with
-  a veth pair is documented as a manual exercise, not automated.
-- User namespaces. Everything here runs as real root, not a mapped,
-  unprivileged one.
+  isolated and stays that way.
+- User namespaces, capability dropping and seccomp. Root in the container
+  is real root on the host's kernel. The read-only mounts over parts of
+  `/proc` prevent accidents, not attacks. **Do not run untrusted code in
+  this.**
+- `/sys`, `/dev/pts` and `/dev/shm`. Programs that need them will not work.
 
 ## Project structure
 
 ```
-container.go     the entire runtime, one file
+container.go     entry point and launcher: clone, wait, clean up
+cli.go           flags and argument parsing
+cgroup.go        creating, applying and removing the resource limits
+init.go          PID 1 inside the container: start, reap, forward signals
+rootfs.go        overlay, /proc, /dev and pivot_root
+*_test.go        unit tests
+scripts/
+  setup-rootfs.sh  builds the layers directory from busybox
+  e2e.sh           end-to-end tests
 layers/          generated at setup time, not committed
   lower/         read-only base filesystem
   upper/         container writes land here
   work/          OverlayFS internal scratch space
   merged/        the combined view the container is pivoted into
 ```
+
+One layers directory serves one container at a time. To run several, give
+each its own.
