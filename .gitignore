@@ -1,39 +1,12 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
-# Binaries for programs and plugins
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
+# Built binary
+/container-from-scratch
 
-# Test binary, built with `go test -c`
+# Root filesystem layers made by scripts/setup-rootfs.sh
+/layers/
+
+# Go test binaries, coverage and profiles
 *.test
-
-# Code coverage profiles and other test artifacts
 *.out
-coverage.*
-*.coverprofile
-profile.cov
 
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
-go.work
-go.work.sum
-
-# env file
-.env
-
-# Editor/IDE
+# Editors
 .idea/
-# .vscode/
-
-# Built binary (no extension on Linux, so *.exe above won't catch it)
-container-from-scratch
-
-# Generated rootfs used for pivot_root testing (stage 4+)
-rootfs/
-layers/

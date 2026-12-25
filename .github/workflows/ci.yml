@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "needs gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go build -o container-from-scratch .
+      - run: go test -race ./...
+      - run: shellcheck scripts/*.sh
+
+      - name: End-to-end tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox-static
+          bash scripts/setup-rootfs.sh ./layers
+          sudo bash scripts/e2e.sh ./container-from-scratch ./layers
