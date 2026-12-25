@@ -1,0 +1,8 @@
+version: "2"
+
+linters:
+  exclusions:
+    # Do not ask for error checks on deferred Close calls and similar, where
+    # there is nothing useful to do with the error.
+    presets:
+      - std-error-handling
